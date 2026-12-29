@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+ROAM_SHELL_TEST_DIR=$(mktemp -d /tmp/roam-shell.XXXXXX)
+export ROAM_SHELL_TEST_DIR
+python3 fake-model.py "$ROAM_SHELL_TEST_DIR" &
+fixture=$!
+cleanup() {
+  kill "$fixture" || true
+  wait "$fixture" 2>/dev/null || true
+  ./run --stop-test "$ROAM_SHELL_TEST_DIR" && rm -rf "$ROAM_SHELL_TEST_DIR"
+}
+trap cleanup EXIT
+while [ ! -s "$ROAM_SHELL_TEST_DIR/models.json" ]; do kill -0 "$fixture"; sleep 0.05; done
+emacs -Q --batch -L . "$@" -l roam-shell-test.el -f ert-run-tests-batch-and-exit

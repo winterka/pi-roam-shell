@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+base=${PI_ROAM_RUNTIME:-}
+if [ -z "$base" ]; then
+  case $(uname) in
+    Darwin) root="$HOME/Library/Application Support/Pi/runtime";;
+    *) root="${XDG_DATA_HOME:-$HOME/.local/share}/pi/runtime";;
+  esac
+  for path in "$root"/*; do
+    if [ -x "$path/node/bin/node" ]; then
+      [ -z "$base" ] || { echo 'Multiple runtimes: set PI_ROAM_RUNTIME' >&2; exit 1; }
+      base=$path
+    fi
+  done
+fi
+: "${base:?Set PI_ROAM_RUNTIME to a Pi distribution containing node/ and pi-roam/}"
+if [ "${1:-}" = --stop-test ]; then
+  exec "$base/node/bin/node" "$base/pi-roam/node_modules/@earendil-works/pi-roam/dist/pi-roam.js" stop --dir "$2"
+fi
+exec "$base/node/bin/node" "$(dirname "$0")/bridge.mjs" "$base/pi-roam/node_modules/@earendil-works/pi-roam" "$@"
