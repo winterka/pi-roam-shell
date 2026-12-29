@@ -1,3 +1,4 @@
+import { assistantRows } from "./transcript.mjs";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -112,11 +113,13 @@ function words(content) {
     .map((p) => {
       if (p.type === "text") return p.text;
       if (p.type === "image") return "[image]";
-      if (p.type === "toolCall")
-        return `→ ${p.name} ${JSON.stringify(p.arguments ?? {}).slice(0, 240)}`;
     })
     .filter(Boolean)
     .join("\n");
+}
+function entryRows(entry) {
+  const message = entry.model?.[0];
+  return message?.role === "assistant" ? assistantRows(message) : [row(entry)];
 }
 function row(entry) {
   const m = entry.model?.[0];
@@ -131,8 +134,6 @@ function row(entry) {
           : m.content,
       ),
     ];
-  if (m?.role === "assistant")
-    return ["Pi", words(m.content) || m.errorMessage];
   if (m?.role === "toolResult")
     return [
       m.toolName ?? "tool",
@@ -144,12 +145,12 @@ function row(entry) {
 function render(feed, view) {
   if (!view || feeds.get(feed.session) !== feed) return;
   for (const e of view.entries)
-    if (!feed.rows.has(e.id)) feed.rows.set(e.id, row(e));
+    if (!feed.rows.has(e.id)) feed.rows.set(e.id, entryRows(e));
   feed.view = view;
   const live = view.docs["pi.live"] ?? {};
   // During token streaming the committed transcript rarely changes.
   if (feed.sent !== feed.rows.size) {
-    const lines = [...feed.rows].sort(([a], [b]) => a - b).map(([, r]) => r);
+    const lines = [...feed.rows].sort(([a], [b]) => a - b).flatMap(([, rows]) => rows);
     write({
       event: "history",
       session: feed.session,
@@ -159,7 +160,7 @@ function render(feed, view) {
   }
   const lines = [];
   if (live.generation?.message)
-    lines.push(["Pi", words(live.generation.message.content)]);
+    lines.push(...assistantRows(live.generation.message));
   if (live.runFailure)
     lines.push(["Error", live.runFailure.detail ?? live.runFailure.reason]);
   const pending = (view.docs["pi.inbox"]?.items ?? []).filter(

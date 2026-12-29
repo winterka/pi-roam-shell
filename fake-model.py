@@ -15,7 +15,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        for delta in [{'role': 'assistant', 'content': 'Pong'}, {'content': ' 🌊'}, {}]:
+        for delta in [{'role': 'assistant', 'content': '**Pong'}, {'content': ' 🌊**'}, {}]:
             packet = dict(id='local', object='chat.completion.chunk', model='echo',
                           created=int(time.time()), choices=[dict(index=0, delta=delta,
                           finish_reason=None if delta else 'stop')])

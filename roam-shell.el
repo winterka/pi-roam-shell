@@ -13,6 +13,12 @@
   (list (expand-file-name "run" (file-name-directory (or load-file-name buffer-file-name))))
   "Local bridge command.  Append --pi NAME or --dir PATH for a different Pi."
   :type '(repeat string))
+(defcustom roam-shell-markdown t
+  "Render Pi replies when the optional markdown-mode package is available."
+  :type 'boolean)
+(defvar-local roam-shell--rows nil)
+(defvar-local roam-shell--tail nil)
+(defvar-local roam-shell--format-cache nil)
 (defvar roam-shell--process nil)
 (defvar roam-shell--counter 0)
 (defvar roam-shell--answers (make-hash-table))
@@ -100,12 +106,87 @@
                (`(nil ,_ ,_ ,_ . ,_)
                 (cl-incf (nth 3 entry) delta) (setcdr (nthcdr 3 entry) (+ delta (nthcdr 4 entry))))))))
 
-(defun roam-shell--insert-lines (lines)
+(declare-function markdown-mode "markdown-mode")
+(declare-function markdown-toggle-markup-hiding "markdown-mode")
+(defvar markdown-fontify-code-blocks-natively)
+
+(defun roam-shell--markdown (source)
+  "Fontify SOURCE as one isolated message, keeping the exact source text."
+  (save-match-data
+    (with-temp-buffer
+      ;; Never let a language name in an agent reply select an Emacs mode.
+      (let ((markdown-fontify-code-blocks-natively nil))
+        (delay-mode-hooks (markdown-mode))
+        (markdown-toggle-markup-hiding 1)
+        (insert source "\n")
+        (font-lock-ensure))
+      ;; Discard parser state, buffer references and Markdown's interactive
+      ;; keymaps.  Only inert presentation properties belong in the shell.
+      (let ((result (substring-no-properties source))
+            (pos 1) (end (1+ (length source))))
+        (while (< pos end)
+          (let ((next (next-property-change pos nil end)))
+            (dolist (prop '(face display invisible help-echo))
+              (let ((value (get-text-property pos prop)))
+                (when (and value (or (memq prop '(face invisible)) (stringp value)))
+                  (put-text-property (1- pos) (1- next) prop value result))))
+            (setq pos next)))
+        result))))
+
+(defun roam-shell--json (source)
+  "Highlight formatted tool arguments without changing their JSON text."
+  (with-temp-buffer
+    (delay-mode-hooks (js-json-mode))
+    (insert source)
+    (font-lock-ensure)
+    (let ((result (substring-no-properties source)) (pos 1))
+      (while (< pos (point-max))
+        (let ((next (next-single-property-change pos 'face nil (point-max)))
+              (face (get-text-property pos 'face)))
+          (when face
+            (put-text-property (1- pos) (1- next) 'face
+                               (if (eq (char-after next) ?:) 'font-lock-keyword-face face)
+                               result))
+          (setq pos next)))
+      result)))
+
+(defun roam-shell--insert-lines (lines markdown &optional cache)
   (dolist (row lines)
-    (insert (propertize (car row) 'face (pcase (car row)
-                                          ("Pi" 'font-lock-keyword-face)
-                                          ("Error" 'error) (_ 'font-lock-function-name-face)))
-            "\n" (cadr row) "\n\n")))
+    (let* ((body (cadr row))
+           (renderer (pcase (nth 2 row)
+                       ("json" #'roam-shell--json)
+                       ("markdown" (and markdown #'roam-shell--markdown))))
+           (formatted
+            (when renderer
+              (let ((cached (and cache (gethash body cache))))
+                (if (eq renderer (car cached)) (cdr cached)
+                  (let ((text (condition-case nil (funcall renderer body)
+                                (error body))))
+                    (when cache (puthash body (cons renderer text) cache))
+                    text))))))
+      (insert (propertize (car row) 'face (pcase (car row)
+                                            ("Pi" 'font-lock-keyword-face)
+                                            ("Error" 'error) (_ 'font-lock-function-name-face)))
+              "\n" (or formatted body) "\n\n"))))
+
+(defun roam-shell-toggle-markdown ()
+  "Switch between rendered replies and their original Markdown source."
+  (interactive)
+  (unless (or roam-shell-markdown (require 'markdown-mode nil t))
+    (user-error "Install markdown-mode to render replies"))
+  (setq-local roam-shell-markdown (not roam-shell-markdown))
+  (setq roam-shell--committed (or roam-shell--committed (cons t roam-shell--rows)))
+  (roam-shell--render roam-shell--tail)
+  (message "Roam: %s" (if roam-shell-markdown "rendered Markdown" "source")))
+
+(defun roam-shell--sync-properties (base text length)
+  ;; A closing delimiter can change the styling of already displayed text.
+  ;; Updating properties in place also preserves point and window positions.
+  (let ((pos 0))
+    (while (< pos length)
+      (let ((next (next-property-change pos text length)))
+        (set-text-properties (+ base pos) (+ base next) (text-properties-at pos text))
+        (setq pos next)))))
 
 (defun roam-shell--render (lines)
   ;; A token update replaces only the live tail.  Leave both a reader's
@@ -116,27 +197,32 @@
            (old-end (marker-position roam-shell--prompt))
            (base (if roam-shell--committed 1 roam-shell--live-start))
            (committed roam-shell--committed)
+           (markdown roam-shell-markdown)
+           (cache roam-shell--format-cache)
            (boundary nil)
            (text (with-temp-buffer
-                   (roam-shell--insert-lines (cdr committed))
+                   (roam-shell--insert-lines (cdr committed) markdown cache)
                    (setq boundary (+ base (buffer-size)))
-                   (roam-shell--insert-lines lines)
+                   (roam-shell--insert-lines lines markdown)
                    (insert (propertize "❯ " 'face 'success))
                    (add-text-properties (point-min) (point-max)
                                         '(read-only t rear-nonsticky t front-sticky (read-only)))
                    (buffer-string)))
            (match (compare-strings text nil nil (buffer-substring-no-properties base old-end) nil nil)))
-      (setq roam-shell--committed nil roam-shell--live-start boundary)
-      (unless (eq match t)
-        (let ((inhibit-read-only t) (start (1- (abs match))))
-          (with-silent-modifications
+      (when committed (setq roam-shell--rows (cdr committed)))
+      (setq roam-shell--committed nil roam-shell--live-start boundary roam-shell--tail lines)
+      (let ((inhibit-read-only t)
+            (start (if (eq match t) (length text) (1- (abs match)))))
+        (with-silent-modifications
+          (roam-shell--sync-properties base text start)
+          (unless (eq match t)
             (save-excursion
               (goto-char (+ base start))
               (delete-region (point) old-end)
               (insert (substring text start))
-              (set-marker roam-shell--prompt (point)))))
-        (roam-shell--rebase-undo (- roam-shell--prompt old-end))
-        (when (>= draft-offset 0) (goto-char (+ roam-shell--prompt draft-offset)))))))
+              (set-marker roam-shell--prompt (point))))))
+      (roam-shell--rebase-undo (- roam-shell--prompt old-end))
+      (when (>= draft-offset 0) (goto-char (+ roam-shell--prompt draft-offset))))))
 
 (defun roam-shell--draft () (buffer-substring-no-properties roam-shell--prompt (point-max)))
 (defun roam-shell--replace (text)
@@ -191,6 +277,7 @@
       (message "Using %s · %s" (alist-get 'model m) level))))
 
 (defvar-keymap roam-shell-mode-map
+  "C-c C-v" #'roam-shell-toggle-markdown
   "C-c C-c" #'roam-shell-send "C-c C-s" #'roam-shell-steer "C-c C-k" #'roam-shell-stop
   "C-c C-r" #'roam-shell-refresh "C-c C-p" #'roam-shell-compose "C-c C-o" #'roam-shell-older
   "C-c C-m" #'roam-shell-model "C-c C-u" #'roam-shell-up "M-p" #'roam-shell-previous "M-n" #'roam-shell-next)
@@ -199,6 +286,9 @@
   "Live session with a writable draft below the transcript."
   (setq-local header-line-format '(:eval (concat "  " roam-shell--status "     C-c C-c send   C-c C-k stop   C-c C-u up")))
   (setq-local roam-shell--prompt (point-min-marker) roam-shell--history (make-ring 100))
+  (setq-local roam-shell-markdown (and roam-shell-markdown (require 'markdown-mode nil t) t)
+              roam-shell--format-cache (make-hash-table :test 'equal :weakness 'key))
+  (add-to-invisibility-spec 'markdown-markup)
   (visual-line-mode 1)
   (roam-shell--render nil)
   (add-hook 'kill-buffer-query-functions
